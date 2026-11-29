@@ -62,6 +62,7 @@ pub fn build(b: *std.Build) void {
         const vt_mod = d.module("ghostty-vt");
         if (target.result.os.tag == .openbsd) vt_mod.sanitize_c = .off;
         exe_mod.addImport("ghostty-vt", vt_mod);
+        addPngDecoder(exe_mod, vt_mod);
     }
 
     // zmx module: programmatic interface for embedding or external tools
@@ -83,6 +84,7 @@ pub fn build(b: *std.Build) void {
         const vt_mod = d.module("ghostty-vt");
         if (target.result.os.tag == .openbsd) vt_mod.sanitize_c = .off;
         zmx_pkg_mod.addImport("ghostty-vt", vt_mod);
+        addPngDecoder(zmx_pkg_mod, vt_mod);
     }
 
     // Examples: build the usage examples in examples/ against the zmx module
@@ -159,6 +161,7 @@ pub fn build(b: *std.Build) void {
             "ghostty-vt",
             test_dep.module("ghostty-vt"),
         );
+        addPngDecoder(test_module, test_dep.module("ghostty-vt"));
         const exe_unit_tests = b.addTest(.{
             .root_module = test_module,
             // .use_llvm = true,
@@ -224,6 +227,7 @@ pub fn build(b: *std.Build) void {
                 .@"emit-macos-app" = false,
             })) |release_dep| {
                 release_mod.addImport("ghostty-vt", release_dep.module("ghostty-vt"));
+                addPngDecoder(release_mod, release_dep.module("ghostty-vt"));
             }
 
             // const is_local_macos = resolved.result.os.tag == .macos;
@@ -258,4 +262,17 @@ pub fn build(b: *std.Build) void {
             release_step.dependOn(&install_sha.step);
         }
     }
+}
+
+/// libghostty-vt leaves PNG decoding to its embedder, so Kitty graphics PNGs
+/// (the format most programs send) were dropped from the session state. Its
+/// own wuffs module, present whenever Kitty graphics is built in, decodes them.
+fn addPngDecoder(mod: *std.Build.Module, vt_mod: *std.Build.Module) void {
+    const options = b_options: {
+        const o = mod.owner.addOptions();
+        o.addOption(bool, "has_wuffs", vt_mod.import_table.get("wuffs") != null);
+        break :b_options o;
+    };
+    mod.addOptions("png_options", options);
+    if (vt_mod.import_table.get("wuffs")) |wuffs| mod.addImport("wuffs", wuffs);
 }

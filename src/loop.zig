@@ -242,6 +242,8 @@ fn initTerminal(gpa: std.mem.Allocator, io: std.Io, size: ipc.Resize, cfg: *cons
         .rows = size.rows,
         .max_scrollback_lines = cfg.max_scrollback_lines,
         .max_scrollback_bytes = null, // Let the line limit control scrollback.
+        // Decoded images kept for replay on attach (libghostty-vt's default is 10MB).
+        .kitty_image_storage_limit = 32 * 1000 * 1000,
     });
 }
 
@@ -249,6 +251,7 @@ fn initTerminal(gpa: std.mem.Allocator, io: std.Io, size: ipc.Resize, cfg: *cons
 /// clients.  It uses poll() as its non-blocking mechanism.
 fn daemonLoop(daemon: *Daemon, gpa: std.mem.Allocator, io: std.Io, server_sock_fd: lib_posix.socket_t, pty_fd: i32) !void {
     std.log.info("daemon started session={s} pty_fd={d}", .{ daemon.session_name, pty_fd });
+    util.installPngDecoder();
 
     try signal.openSignalPipe();
     _ = signal.installWakeHandler(@backingInt(lib_posix.SIG.TERM));

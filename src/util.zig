@@ -4,6 +4,7 @@ const has_daemon = if (@hasDecl(build_options, "has_daemon")) build_options.has_
 pub const terminal = if (has_daemon) @import("terminal.zig") else struct {};
 pub const isUserInput = if (has_daemon) terminal.isUserInput else struct {};
 pub const serializeTerminalState = if (has_daemon) terminal.serializeTerminalState else struct {};
+pub const installPngDecoder = if (has_daemon) terminal.installPngDecoder else struct {};
 pub const serializeTerminal = if (has_daemon) terminal.serializeTerminal else struct {};
 pub const serializeTerminalRange = if (has_daemon) terminal.serializeTerminalRange else struct {};
 const ipc = @import("ipc.zig");

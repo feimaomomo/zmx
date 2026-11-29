@@ -12,6 +12,109 @@ pub const ghostty_vt = if (has_daemon) @import("ghostty-vt") else struct {
 };
 
 pub const HistoryFormat = util.HistoryFormat;
+const png_options = if (has_daemon) @import("png_options") else struct {
+    pub const has_wuffs = false;
+};
+
+/// libghostty-vt has no PNG decoder of its own, so the session's terminal
+/// dropped every Kitty graphics PNG (`EINVAL: unsupported format`) and had
+/// no image to replay to an attaching client. Call once per process.
+pub fn installPngDecoder() void {
+    if (comptime has_daemon and png_options.has_wuffs) ghostty_vt.sys.decode_png = &decodePng;
+}
+
+fn decodePng(alloc: std.mem.Allocator, data: []const u8) ghostty_vt.sys.DecodeError!ghostty_vt.sys.Image {
+    const wuffs = @import("wuffs");
+    const result = wuffs.png.decode(alloc, data) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidData,
+    };
+    return .{ .width = result.width, .height = result.height, .data = result.data };
+}
+
+/// Kitty graphics live beside the cells, so an attaching client got the
+/// placeholder cells but never the images, and showed nothing there. Resend
+/// every complete RGB/RGBA image (PNGs were decoded on arrival), then its
+/// virtual placements (U=1, drawn through the replayed placeholder cells) and
+/// those placed on a visible cell. Placements relative to another one, or
+/// scrolled into history, are not restored. q=2 keeps the client's replies
+/// from reaching the program as input. Ends with the cursor at the top left
+/// if it moved.
+fn writeKittyImages(writer: *std.Io.Writer, screen: anytype) std.Io.Writer.Error!void {
+    if (comptime @TypeOf(screen.kitty_images) == void) return;
+    const storage = &screen.kitty_images;
+
+    var images = storage.images.valueIterator();
+    while (images.next()) |image| {
+        const f = replayFormat(image.*) orelse continue;
+        try writeImageData(writer, image.id, f, image.width, image.height, image.data.bytes().?);
+    }
+
+    var moved = false;
+    var placements = storage.placements.iterator();
+    while (placements.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const placement = entry.value_ptr.*;
+        const image = storage.images.get(key.image_id) orelse continue;
+        if (replayFormat(image) == null) continue;
+        switch (placement.location) {
+            .virtual => try writer.writeAll("\x1b_Ga=p,U=1,q=2"),
+            .pin => |pin| {
+                const at = (screen.pages.pointFromPin(.active, pin.*) orelse continue).coord();
+                try writer.print("\x1b[{d};{d}H\x1b_Ga=p,q=2,C=1", .{ at.y + 1, at.x + 1 });
+                moved = true;
+            },
+            .relative => continue,
+        }
+        try writer.print(",i={d}", .{key.image_id});
+        if (key.placement_id.tag == .external) try writer.print(",p={d}", .{key.placement_id.id});
+        const fields = [_]struct { name: u8, value: i64 }{
+            .{ .name = 'c', .value = placement.columns },
+            .{ .name = 'r', .value = placement.rows },
+            .{ .name = 'x', .value = placement.source_x },
+            .{ .name = 'y', .value = placement.source_y },
+            .{ .name = 'w', .value = placement.source_width },
+            .{ .name = 'h', .value = placement.source_height },
+            .{ .name = 'X', .value = placement.x_offset },
+            .{ .name = 'Y', .value = placement.y_offset },
+            .{ .name = 'z', .value = placement.z },
+        };
+        for (fields) |field| {
+            if (field.value != 0) try writer.print(",{c}={d}", .{ field.name, field.value });
+        }
+        try writer.writeAll("\x1b\\");
+    }
+    if (moved) try writer.writeAll("\x1b[H");
+}
+
+fn replayFormat(image: anytype) ?u8 {
+    const bytes = image.data.bytes() orelse return null;
+    if (bytes.len == 0) return null;
+    return switch (image.format) {
+        .rgb => 24,
+        .rgba => 32,
+        else => null,
+    };
+}
+
+fn writeImageData(writer: *std.Io.Writer, id: u32, f: u8, width: u32, height: u32, bytes: []const u8) std.Io.Writer.Error!void {
+    const encoder = std.base64.standard.Encoder;
+    const chunk = 3072; // 4096 base64 characters per escape sequence
+    var encoded: [encoder.calcSize(chunk)]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const end = @min(offset + chunk, bytes.len);
+        const more: u1 = @intFromBool(end < bytes.len);
+        if (offset == 0) {
+            try writer.print("\x1b_Ga=t,q=2,f={d},s={d},v={d},i={d},m={d};", .{ f, width, height, id, more });
+        } else {
+            try writer.print("\x1b_Gq=2,m={d};", .{more});
+        }
+        try writer.writeAll(encoder.encode(&encoded, bytes[offset..end]));
+        try writer.writeAll("\x1b\\");
+        offset = end;
+    }
+}
 
 /// True when a CSI carries a private marker (`?`, `>`, `=`, `<`). Keyboard
 /// encodings never use one, but the replies a terminal sends on its own do:
@@ -175,6 +278,8 @@ fn writePrimaryBehindAlternate(writer: *std.Io.Writer, term: *ghostty_vt.Termina
     visible.content = .{ .selection = ghostty_vt.Selection.init(top_left, bottom_right, false) };
     try visible.format(writer);
 
+    try writeKittyImages(writer, primary);
+
     visible.content = .none;
     visible.extra = .none;
     visible.extra.cursor = true;
@@ -307,6 +412,11 @@ pub fn serializeTerminalState(alloc: std.mem.Allocator, term: *ghostty_vt.Termin
         .pwd = false, // emitted below without the sentinel the formatter includes
         .keyboard = true,
         .screen = .all,
+    };
+
+    writeKittyImages(&builder.writer, term.screens.active) catch |err| {
+        std.log.warn("failed to format kitty images err={s}", .{@errorName(err)});
+        return null;
     };
 
     vis_fmt.format(&builder.writer) catch |err| {
@@ -873,6 +983,63 @@ test "serializeTerminalState keeps the primary screen behind an alternate screen
     defer alloc.free(actual);
     try testing.expectEqualStrings(expected, actual);
     try expectCursorAt(&client, term.screens.active.cursor.y, term.screens.active.cursor.x);
+}
+
+test "serializeTerminalState replays kitty images and their placements" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    installPngDecoder();
+
+    // A 2x1 RGBA PNG shown on a cell, the same image placed for unicode
+    // placeholders, and a 1x1 RGB image with no placement.
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAD0lEQVR4nGP4z8DwHwgbABB5A359Y87XAAAAAElFTkSuQmCC";
+    var term = try testCreateTerminal(alloc, io, 40, 8, "hello\r\n" ++
+        "\x1b[3;5H\x1b_Ga=T,f=100,i=7,c=2,r=1,q=2;" ++ png ++ "\x1b\\" ++
+        "\x1b_Ga=p,U=1,i=7,p=3,c=2,r=1,q=2\x1b\\" ++
+        "\x1b_Ga=t,f=24,s=1,v=1,i=9,q=2;AQID\x1b\\" ++
+        "\x1b[6;1H");
+    defer term.deinit(alloc);
+    const source = &term.screens.active.kitty_images;
+    try testing.expectEqual(@as(usize, 2), source.images.count());
+    try testing.expectEqual(@as(usize, 2), source.placements.count());
+
+    var client = try serializeRoundtrip(alloc, io, &term);
+    defer client.deinit(alloc);
+    try expectScreensMatch(alloc, &term, &client);
+    try expectCursorAt(&client, 5, 0);
+
+    const restored = &client.screens.active.kitty_images;
+    for ([_]u32{ 7, 9 }) |id| {
+        const want = source.images.get(id).?;
+        const got = restored.images.get(id) orelse return error.TestExpectedEqual;
+        try testing.expectEqual(want.width, got.width);
+        try testing.expectEqual(want.height, got.height);
+        try testing.expectEqualSlices(u8, want.data.bytes().?, got.data.bytes().?);
+    }
+    try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255, 0, 255, 0, 128 }, restored.images.get(7).?.data.bytes().?);
+
+    try testing.expectEqual(source.placements.count(), restored.placements.count());
+    var it = restored.placements.iterator();
+    var virtual: usize = 0;
+    var on_cell: usize = 0;
+    while (it.next()) |entry| {
+        try testing.expectEqual(@as(u32, 7), entry.key_ptr.image_id);
+        switch (entry.value_ptr.location) {
+            .virtual => {
+                virtual += 1;
+                try testing.expectEqual(@as(u32, 3), entry.key_ptr.placement_id.id);
+            },
+            .pin => |pin| {
+                on_cell += 1;
+                const at = client.screens.active.pages.pointFromPin(.active, pin.*).?.coord();
+                try testing.expectEqual(@as(u32, 2), at.y);
+                try testing.expectEqual(@as(u32, 4), at.x);
+            },
+            .relative => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), virtual);
+    try testing.expectEqual(@as(usize, 1), on_cell);
 }
 
 test "serializeTerminalState keeps soft wraps so a wider client reflows them" {
