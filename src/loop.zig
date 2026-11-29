@@ -1039,10 +1039,13 @@ pub const Daemon = struct {
         client.is_terminal = true;
         client.wants_output = true;
 
-        if (self.leader_client_fd == null) {
+        // The attaching client leads, as one that types does (handleInput).
+        // Otherwise its snapshot was laid out for the previous leader's size:
+        // a pane attaching while a wider window still held the session got
+        // every row wrapped, and the program's redraw did not repair it.
+        if (self.leader_client_fd != client.socket_fd) {
             try self.setLeader(gpa, client);
         }
-        const is_leader = self.leader_client_fd == client.socket_fd;
         const resize = std.mem.bytesToValue(ipc.Resize, payload);
 
         // Resize our terminal (not yet the PTY) to the leader's size before
@@ -1051,9 +1054,7 @@ pub const Daemon = struct {
         // Cursor position stays consistent because it is serialized from the
         // same, already-resized terminal; the PTY is resized below, so the
         // shell's own SIGWINCH redraw still arrives after the snapshot.
-        if (is_leader) {
-            try resizeTerm(gpa, term, resize.cols, resize.rows);
-        }
+        try resizeTerm(gpa, term, resize.cols, resize.rows);
 
         if (self.has_pty_output) {
             const cursor = &term.screens.active.cursor;
@@ -1074,24 +1075,21 @@ pub const Daemon = struct {
             }
         }
 
-        // only resize if leader
-        if (is_leader) {
-            var ws = resize.winsize();
-            _ = cross.ioctl(pty_fd, cross.TIOCSWINSZ, &ws);
+        var ws = resize.winsize();
+        _ = cross.ioctl(pty_fd, cross.TIOCSWINSZ, &ws);
 
-            // On re-attach, deliver SIGWINCH to the foreground process group so
-            // incremental renderers (Ink, Claude Code, etc.) know to repaint.
-            // If the size changed, TIOCSWINSZ above already sent SIGWINCH; if the size
-            // was unchanged, the kernel suppressed it, so signal the pgrp explicitly.
-            if (self.has_pty_output) {
-                var pgrp: lib_posix.pid_t = 0;
-                if (cross.ioctl(pty_fd, cross.TIOCGPGRP, &pgrp) == 0 and pgrp > 0) {
-                    lib_posix.kill(-pgrp, .WINCH) catch {};
-                }
+        // On re-attach, deliver SIGWINCH to the foreground process group so
+        // incremental renderers (Ink, Claude Code, etc.) know to repaint.
+        // If the size changed, TIOCSWINSZ above already sent SIGWINCH; if the size
+        // was unchanged, the kernel suppressed it, so signal the pgrp explicitly.
+        if (self.has_pty_output) {
+            var pgrp: lib_posix.pid_t = 0;
+            if (cross.ioctl(pty_fd, cross.TIOCGPGRP, &pgrp) == 0 and pgrp > 0) {
+                lib_posix.kill(-pgrp, .WINCH) catch {};
             }
-
-            std.log.debug("init resize rows={d} cols={d}", .{ resize.rows, resize.cols });
         }
+
+        std.log.debug("init resize rows={d} cols={d}", .{ resize.rows, resize.cols });
     }
 
     pub fn handleResize(
@@ -1728,4 +1726,39 @@ test "handleEnvGet returns leader client's environment variables including unset
     try daemon.handleEnvGet(alloc, &client_req);
     const pay3 = client_req.write_buf.items[@sizeOf(ipc.Header)..];
     try std.testing.expectEqualStrings("DISPLAY=:99\n", pay3);
+}
+
+test "an attaching client leads and gets a snapshot at its own size" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var daemon = testDaemon();
+    defer daemon.clients.deinit(alloc);
+    defer daemon.pty_write_buf.deinit(alloc);
+    var term = try ghostty_vt.Terminal.init(io, alloc, .{ .cols = 68, .rows = 10, .max_scrollback_lines = 100 });
+    defer term.deinit(alloc);
+    daemon.has_pty_output = true;
+
+    // A pipe, not a PTY: the size ioctls fail and are ignored.
+    const pty = try lib_posix.pipe2(.{});
+    defer lib_posix.close(pty[0]);
+    defer lib_posix.close(pty[1]);
+    const fds = try lib_posix.pipe2(.{});
+    const wide = try testClient(alloc, fds[0], false);
+    const narrow = try testClient(alloc, fds[1], false);
+    try daemon.clients.append(alloc, wide);
+    try daemon.clients.append(alloc, narrow);
+    defer for (daemon.clients.items) |c| {
+        c.deinit(alloc);
+        alloc.destroy(c);
+    };
+
+    // tssh's restore: the full-width login pane attaches the session first,
+    // then the half-width pane that will keep it.
+    try daemon.handleInit(alloc, wide, pty[0], &term, std.mem.asBytes(&ipc.Resize{ .rows = 10, .cols = 137 }));
+    try std.testing.expectEqual(@as(?i32, wide.socket_fd), daemon.leader_client_fd);
+    try std.testing.expectEqual(@as(u16, 137), term.cols);
+
+    try daemon.handleInit(alloc, narrow, pty[0], &term, std.mem.asBytes(&ipc.Resize{ .rows = 10, .cols = 68 }));
+    try std.testing.expectEqual(@as(?i32, narrow.socket_fd), daemon.leader_client_fd);
+    try std.testing.expectEqual(@as(u16, 68), term.cols);
 }
