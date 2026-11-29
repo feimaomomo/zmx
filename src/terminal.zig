@@ -129,6 +129,65 @@ fn writeCursorStyle(writer: *std.Io.Writer, term: *ghostty_vt.Terminal) !void {
     try writer.print("\x1b[{d} q", .{style});
 }
 
+/// A full-screen program runs on the alternate screen while the shell that
+/// started it stays on the primary one, with its history. The formatter below
+/// emits only the active screen, so a client attaching meanwhile got an empty
+/// primary screen and showed nothing once the program exited. Replay the
+/// primary screen first (history, rows, then cursor), then switch to the
+/// alternate screen the way the program did, which saves this cursor for its
+/// exit, and home the cursor for the alternate screen's contents. Returns
+/// whether it switched; the caller must then not replay those modes again.
+/// See: https://github.com/neurosnap/zmx/issues/297
+const alternate_screen_modes = [_]struct { mode: ghostty_vt.Mode, value: u16 }{
+    .{ .mode = .alt_screen_legacy, .value = 47 },
+    .{ .mode = .alt_screen, .value = 1047 },
+    .{ .mode = .alt_screen_save_cursor_clear_enter, .value = 1049 },
+};
+
+fn writePrimaryBehindAlternate(writer: *std.Io.Writer, term: *ghostty_vt.Terminal) std.Io.Writer.Error!bool {
+    if (term.screens.active_key != .alternate) return false;
+    const primary = term.screens.get(.primary) orelse return false;
+    const pages = &primary.pages;
+    const opts: ghostty_vt.formatter.Options = .{ .emit = .vt, .unwrap = true };
+
+    // History first, scrolled out of the viewport exactly as for the active
+    // screen in serializeTerminalState.
+    const screen_top = pages.getTopLeft(.screen);
+    const active_top = pages.getTopLeft(.active);
+    if (!screen_top.eql(active_top)) {
+        if (active_top.up(1)) |history_bottom| {
+            var bottom = history_bottom;
+            bottom.x = @intCast(pages.cols - 1);
+            var history: ghostty_vt.formatter.ScreenFormatter = .init(primary, opts);
+            history.content = .{ .selection = ghostty_vt.Selection.init(screen_top, bottom, false) };
+            try history.format(writer);
+        }
+        for (0..pages.rows) |_| try writer.writeAll("\r\n");
+    }
+    try writer.writeAll("\x1b[2J\x1b[H\x1b[0m");
+
+    const top_left = pages.pin(.{ .active = .{ .x = 0, .y = 0 } }) orelse return false;
+    const bottom_right = pages.pin(.{ .active = .{
+        .x = @intCast(pages.cols - 1),
+        .y = @intCast(pages.rows - 1),
+    } }) orelse return false;
+    var visible: ghostty_vt.formatter.ScreenFormatter = .init(primary, opts);
+    visible.content = .{ .selection = ghostty_vt.Selection.init(top_left, bottom_right, false) };
+    try visible.format(writer);
+
+    visible.content = .none;
+    visible.extra = .none;
+    visible.extra.cursor = true;
+    try visible.format(writer);
+    try writer.writeAll("\x1b[0m");
+
+    for (alternate_screen_modes) |m| {
+        if (term.modes.get(m.mode)) try writer.print("\x1b[?{d}h", .{m.value});
+    }
+    try writer.writeAll("\x1b[H");
+    return true;
+}
+
 pub fn serializeTerminalState(alloc: std.mem.Allocator, term: *ghostty_vt.Terminal) ?[]const u8 {
     var builder: std.Io.Writer.Allocating = .init(alloc);
     defer builder.deinit();
@@ -146,6 +205,21 @@ pub fn serializeTerminalState(alloc: std.mem.Allocator, term: *ghostty_vt.Termin
 
     // If state contains color override, restore it.
     writeColorOverrides(&builder.writer, term);
+
+    const switched = writePrimaryBehindAlternate(&builder.writer, term) catch |err| {
+        std.log.warn("failed to format primary screen err={s}", .{@errorName(err)});
+        return null;
+    };
+    // Already switched above: keep the formatter from switching (and, for
+    // 1049, saving the cursor) a second time. Restored before returning.
+    var hidden_modes: [alternate_screen_modes.len]bool = @splat(false);
+    if (switched) for (alternate_screen_modes, &hidden_modes) |m, *hidden| {
+        hidden.* = term.modes.get(m.mode);
+        if (hidden.*) term.modes.set(m.mode, false);
+    };
+    defer for (alternate_screen_modes, hidden_modes) |m, hidden| {
+        if (hidden) term.modes.set(m.mode, true);
+    };
 
     const pages = &term.screens.active.pages;
     const screen_top = pages.getTopLeft(.screen);
@@ -762,6 +836,43 @@ test "serializeTerminalState alternate screen not leaked" {
     defer alloc.free(plain);
     try testing.expect(std.mem.indexOf(u8, plain, "ALT_MARK") == null);
     try testing.expect(std.mem.indexOf(u8, plain, "MAIN_MARK") != null);
+}
+
+test "serializeTerminalState keeps the primary screen behind an alternate screen" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    // Shell history, a prompt, then a full-screen app on the alternate screen.
+    var term = try testCreateTerminal(alloc, io, 40, 6, "");
+    defer term.deinit(alloc);
+    {
+        var stream = term.vtStream();
+        defer stream.deinit();
+        var buf: [32]u8 = undefined;
+        for (0..20) |index| stream.nextSlice(try std.fmt.bufPrint(&buf, "ROW_{d}\r\n", .{index}));
+        stream.nextSlice("$ vim");
+        stream.nextSlice("\x1b[?1049h\x1b[2J\x1b[3;10HALT_MARK");
+    }
+
+    var client = try serializeRoundtrip(alloc, io, &term);
+    defer client.deinit(alloc);
+    try expectScreensMatch(alloc, &term, &client);
+    // Serializing hides the screen-switch modes only while it formats.
+    try testing.expect(term.modes.get(.alt_screen_save_cursor_clear_enter));
+    try testing.expectEqual(.alternate, client.screens.active_key);
+
+    // Quitting the app must bring back the shell exactly as it was.
+    for ([_]*ghostty_vt.Terminal{ &term, &client }) |t| {
+        var stream = t.vtStream();
+        defer stream.deinit();
+        stream.nextSlice("\x1b[?1049l");
+    }
+    const expected = try term.screens.active.dumpStringAlloc(alloc, .{ .screen = .{ .x = 0, .y = 0 } });
+    defer alloc.free(expected);
+    const actual = try client.screens.active.dumpStringAlloc(alloc, .{ .screen = .{ .x = 0, .y = 0 } });
+    defer alloc.free(actual);
+    try testing.expectEqualStrings(expected, actual);
+    try expectCursorAt(&client, term.screens.active.cursor.y, term.screens.active.cursor.x);
 }
 
 test "serializeTerminalState keeps soft wraps so a wider client reflows them" {
